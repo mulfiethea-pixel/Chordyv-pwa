@@ -6931,12 +6931,44 @@ function hasPro(purchases, sku){
 // =====================
 // 4. Restore Status
 // =====================
+// Helper tunggal untuk acknowledge ke server Vercel
+async function ackPurchaseOnServer(productId, purchaseToken) {
+  if (!purchaseToken) return false;
+  const ackCacheKey = 'cv_acked_' + purchaseToken.slice(-24);
+  if (localStorage.getItem(ackCacheKey) === '1') return true;
+
+  try {
+    const res = await fetch(CV_BACKEND + '/api/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        productId: productId || window.CV_SKU,
+        purchaseToken
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      localStorage.setItem(ackCacheKey, '1');
+      log('Server acknowledge sukses:', data);
+      return true;
+    }
+    console.warn('[Billing][ack-server] Gagal:', data);
+    return false;
+  } catch (err) {
+    console.warn('[Billing][ack-server] Network error:', err);
+    return false;
+  }
+}
+
+// =====================
+// 4. Restore Status
+// =====================
 let cvAckSwept = false;
 
 async function restorePro({retries=5, delayMs=800} = {}) {
   try {
     if (!('getDigitalGoodsService' in window)) {
-      log('Digital Goods API unavailable');
       setTierLabel('Free User');
       showUpgradeCta(true, 'Install from Play for Pro');
       window.cvIsPro = false;
@@ -6949,41 +6981,32 @@ async function restorePro({retries=5, delayMs=800} = {}) {
       const purchases = await dgs.listPurchases?.();
       log('listPurchases try', i, purchases);
 
-      // 🔁 Safety: sekali per sesi, coba acknowledge semua purchase yang ada
+      // Sapu bersih semua purchase aktif via backend Vercel /api/ack
       if (!cvAckSwept && Array.isArray(purchases) && purchases.length) {
         for (const p of purchases) {
           const token = p.purchaseToken || p.token;
-          if (!token) continue;
-
-          try {
-            await dgs.acknowledge(token);
-            console.log('[Billing][restore] acknowledged from restorePro:', token);
-          } catch (ackErr) {
-            console.warn('[Billing][restore] acknowledge failed:', ackErr);
+          const sku = p.itemId || p.productId || p.sku || window.CV_SKU;
+          if (token) {
+            await ackPurchaseOnServer(sku, token);
           }
         }
         cvAckSwept = true;
       }
 
-      // Cek apakah user sudah PRO
       if (hasPro(purchases, window.CV_SKU)) {
         setTierLabel('Premium User ✨');
         window.cvIsPro = true;
         showUpgradeCta(false);
-        log('Status: PRO');
         return true;
       }
 
       if (i < retries) await sleep(delayMs);
     }
 
-    // Kalau gak ketemu purchase PRO
     setTierLabel('Free User');
     window.cvIsPro = false;
     showUpgradeCta(true, '✨ Upgrade to Pro');
-    log('Status: FREE');
     return false;
-
   } catch (err) {
     console.error('[Billing][restore]', err);
     setTierLabel('Free User');
@@ -6992,12 +7015,12 @@ async function restorePro({retries=5, delayMs=800} = {}) {
     return false;
   }
 }
+
 // =====================
 // 5. Purchase Flow
 // =====================
 async function purchasePro() {
   try {
-    // 5.1 Cek dukungan API
     if (!('getDigitalGoodsService' in window)) {
       cvToast('Billing is only available when installed from Google Play.', 'info');
       return;
@@ -7007,14 +7030,12 @@ async function purchasePro() {
       return;
     }
 
-    // 5.2 Ambil Digital Goods Service
     const dgs = await window.getDigitalGoodsService('https://play.google.com/billing');
     const details = await dgs.getDetails([window.CV_SKU]);
     if (!details || !details.length) {
       throw new Error('SKU not found on Play Console: ' + window.CV_SKU);
     }
 
-    // 5.3 Buka payment UI
     const request = new PaymentRequest(
       [{
         supportedMethods: 'https://play.google.com/billing',
@@ -7026,108 +7047,43 @@ async function purchasePro() {
     const resp = await request.show();
     await resp.complete('success');
 
-    // 5.4 Cari purchase yang barusan terjadi & ambil token
-    let match = null;
+    // Ambil token langsung dari detail PaymentResponse atau listPurchases
+    let token = resp?.details?.purchaseToken || resp?.details?.token || null;
 
-    for (let i = 0; i < 4 && !match; i++) {
-      const purchases = await dgs.listPurchases?.();
-      log('ack listPurchases try', i, purchases);
-
-      match = purchases?.find(p =>
-        p.itemId === window.CV_SKU ||
-        p.productId === window.CV_SKU ||
-        p.sku === window.CV_SKU
-      );
-
-      if (!match) {
-        // kasih waktu Play sinkron dulu
-        await sleep(500);
+    if (!token) {
+      for (let i = 0; i < 4 && !token; i++) {
+        const purchases = await dgs.listPurchases?.();
+        const match = purchases?.find(p =>
+          (p.itemId || p.productId || p.sku) === window.CV_SKU
+        );
+        token = match?.purchaseToken || match?.token || null;
+        if (!token) await sleep(500);
       }
     }
 
-    if (!match || !(match.purchaseToken || match.token)) {
-      console.warn('⚠️ [Billing] No matching purchase found to verify');
-      cvToast('⚠️ Purchase not found after payment. Please try again.', 'error');
+    if (!token) {
+      cvToast('⚠️ Purchase not found after payment. Please reopen the app.', 'error');
       return;
     }
 
-    const token = match.purchaseToken || match.token;
-    log('Found purchase token:', token);
+    // Wajib acknowledge ke server Vercel
+    await ackPurchaseOnServer(window.CV_SKU, token);
 
-    // 5.5 VERIFIKASI KE BACKEND
-    try {
-      const verifyRes = await fetch(CV_BACKEND + '/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          packageName: CV_PACKAGE_NAME,
-          purchaseToken: token
-        })
-      });
-      const verifyJson = await verifyRes.json();
-      console.log('[Billing][verify]', verifyJson);
-
-      if (!verifyJson.ok) {
-        console.warn('[Billing] backend verify failed:', verifyJson.error);
-        // kalau mau strict: return;
-      }
-    } catch (e) {
-      console.warn('[Billing][verify] request failed:', e);
-      // masih lanjut ke ack supaya user nggak ke-lock
-    }
-
-    // 5.6 ACK VIA BACKEND (Wajib supaya tidak kena refund otomatis)
-try {
-  console.log('[Billing] Mengirim laporan ke Vercel...');
-  
-  const ackRes = await fetch(CV_BACKEND + '/api/ack', { // Pastikan ada /api/ di sini jika CV_BACKEND cuma link utama
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      productId: window.CV_SKU,  // Ini ID produknya
-      purchaseToken: token       // Ini token dari Google
-    })
-  });
-
-  const ackJson = await ackRes.json();
-  
-  if (ackJson.success) {
-    console.log('[Billing][ack-backend] Berhasil di-acknowledge!', ackJson);
-  } else {
-    console.error('[Billing][ack-backend] Gagal:', ackJson.error);
-  }
-
-} catch (e) {
-  console.warn('[Billing][ack-backend] Network error:', e);
-}
-
-    // 5.7 ACK LOKAL (DGS) – aman karena idempotent
-    try {
-      await dgs.acknowledge(token);
-      console.log('✅ [Billing] Purchase acknowledged via DGS:', token);
-    } catch (ackErr) {
-      console.warn('⚠️ [Billing] DGS acknowledge failed:', ackErr);
-    }
-
-    // 5.8 Sinkron status
-    await sleep(500);
-    await restorePro({ retries: 8, delayMs: 900 });
+    await sleep(400);
+    cvAckSwept = false;
+    await restorePro({ retries: 6, delayMs: 800 });
 
     if (typeof closeUpgrade === 'function') closeUpgrade();
     cvToast('🎉 Purchase successful! Pro features are now active.', 'success');
-
   } catch (err) {
     console.error('[Billing][purchase]', err?.name, err?.message, err);
-
     if (err?.name === 'AbortError' || err?.message?.toLowerCase().includes('canceled')) {
       cvToast('❌ Purchase canceled. You remain on the Free version.', 'info');
       return;
     }
-
     cvToast(`⚠️ Purchase failed: ${err?.name || 'Error'} — ${err?.message || 'Unknown error'}`, 'error');
   }
 }
-
 window.purchasePro = purchasePro;
 window.restorePro  = restorePro;
 // =====================
